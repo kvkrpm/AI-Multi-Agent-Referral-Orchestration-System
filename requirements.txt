@@ -1,0 +1,36 @@
+# ── Web framework ─────────────────────────────────────────────────────────────
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+pydantic==2.7.4
+pydantic-settings==2.3.4
+
+# ── LangGraph + LangChain ─────────────────────────────────────────────────────
+langgraph==0.2.28
+langchain-core==0.3.6
+langchain-community==0.3.2
+langchain-ollama==0.2.0
+
+# ── Groq fallback (optional — only needed if GROQ_API_KEY is set) ─────────────
+langchain-groq==0.2.0
+
+# ── Database ──────────────────────────────────────────────────────────────────
+sqlalchemy==2.0.35
+
+# ── Scraping ──────────────────────────────────────────────────────────────────
+playwright==1.47.0
+
+# ── Embeddings ────────────────────────────────────────────────────────────────
+sentence-transformers==3.1.1
+numpy==1.26.4
+
+# ── HTTP client (health check + LLM fallback check) ──────────────────────────
+httpx==0.27.2
+requests==2.32.3
+
+# ── Frontend ──────────────────────────────────────────────────────────────────
+streamlit==1.38.0
+
+# ── Dev / test ────────────────────────────────────────────────────────────────
+pytest==8.3.3
+pytest-asyncio==0.24.0
+httpx==0.27.2   # also used by TestClient
