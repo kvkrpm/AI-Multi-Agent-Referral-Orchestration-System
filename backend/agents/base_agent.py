@@ -1,4 +1,6 @@
 from abc import ABC, abstractmethod
+import asyncio
+import os
 from typing import Any
 from langchain_ollama import ChatOllama
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -18,16 +20,17 @@ class BaseAgent(ABC):
     def __init__(self, model: str = None, temperature: float = 0.7):
         self.model = model or settings.OLLAMA_MODEL
         self.temperature = temperature
-        self.llm = ChatOllama(
-            model=self.model,
-            base_url=settings.OLLAMA_BASE_URL,
-            temperature=self.temperature,
-            # Optimizations to prevent local compute lag loops
-            num_predict=800,
-            num_ctx=3076,
-            num_thread=4,
-            repeat_penalty=1.2
-        )
+        self.llm = None
+        if os.getenv("LLM_MODE", "auto") == "ollama":
+            self.llm = ChatOllama(
+                model=self.model,
+                base_url=settings.OLLAMA_BASE_URL,
+                temperature=self.temperature,
+                num_predict=800,
+                num_ctx=3076,
+                num_thread=4,
+                repeat_penalty=1.2,
+            )
 
     def _invoke(self, system_prompt: Any, user_prompt: Any) -> str:
         """
@@ -44,13 +47,28 @@ class BaseAgent(ABC):
         else:
             user_prompt = str(user_prompt)
 
-        messages = [
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=user_prompt),
-        ]
         try:
-            response = self.llm.invoke(messages)
-            content = response.content.strip()
+            if self.llm is not None:
+                response = self.llm.invoke([
+                    SystemMessage(content=system_prompt),
+                    HumanMessage(content=user_prompt),
+                ])
+                content = response.content.strip()
+            else:
+                from backend.llm.llm_router import ChatMessage, UserContext, get_router
+
+                response = asyncio.run(
+                    get_router().chat(
+                        UserContext(user_id="pipeline"),
+                        [
+                            ChatMessage(role="system", content=system_prompt),
+                            ChatMessage(role="user", content=user_prompt),
+                        ],
+                        temperature=self.temperature,
+                        max_tokens=600,
+                    )
+                )
+                content = response.content.strip()
             if not content:
                 raise ValueError(f"{self.__class__.__name__} got empty response from LLM.")
             return content

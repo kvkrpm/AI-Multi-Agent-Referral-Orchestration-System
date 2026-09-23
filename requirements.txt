@@ -2,11 +2,11 @@
 fastapi==0.115.0
 uvicorn[standard]==0.30.6
 pydantic==2.7.4
-pydantic-settings==2.3.4
+pydantic-settings==2.4.0
 
 # ── LangGraph + LangChain ─────────────────────────────────────────────────────
 langgraph==0.2.28
-langchain-core==0.3.6
+langchain-core==0.3.10
 langchain-community==0.3.2
 langchain-ollama==0.2.0
 
@@ -26,6 +26,9 @@ numpy==1.26.4
 # ── HTTP client (health check + LLM fallback check) ──────────────────────────
 httpx==0.27.2
 requests==2.32.3
+python-dotenv==1.0.1
+redis==5.0.8
+rq==1.16.2
 
 # ── Frontend ──────────────────────────────────────────────────────────────────
 streamlit==1.38.0

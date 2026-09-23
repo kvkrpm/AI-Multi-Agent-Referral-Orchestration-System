@@ -108,10 +108,18 @@ class ProfileAnalyzerAgent(BaseAgent):
         raw = self._invoke(SYSTEM_PROMPT, prompt)
         analysis_data = self._parse_json(raw)
 
+        # ── FIXED TRACKING VARIATION KEYS ─────────────────────────────────────
+        # Safely align 'match_score' with 'overall_score' requirements
+        # so downstream orchestration steps do not crash with a KeyError.
+        score = analysis_data.get("match_score", analysis_data.get("overall_score", 75))
+        analysis_data["match_score"] = score
+        analysis_data["overall_score"] = score
+
         # Returns flat, sub-nested, and unpacked keys to support all downstream agent references
-        # This completely drops any orphaned references to recruiter_info that don't belong here!
         return {
             "profile_analysis": analysis_data,
             "analysis": analysis_data,
+            "overall_score": score,
+            "match_score": score,
             **analysis_data
         }

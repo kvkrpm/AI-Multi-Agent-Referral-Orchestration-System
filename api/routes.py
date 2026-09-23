@@ -2,94 +2,266 @@
 FastAPI route definitions for ConfidenceReach.
 
 Endpoints:
-    POST /generate          — kick off pipeline, returns full result
-    GET  /message/{id}      — fetch a saved message by session_id
-    GET  /status/{id}       — poll pipeline status (for streaming progress)
-    POST /approve           — user approves + optionally edits a variant
-    POST /feedback          — thumbs up/down + issue note
-    GET  /messages/{user_id}— dashboard: list user's past messages
-    GET  /health            — health check: Ollama + DB connectivity
+    POST /generate — kick off pipeline, returns full result
+    GET /message/{id} — fetch a saved message by session_id
+    GET /status/{id} — poll pipeline status
+    POST /approve — user approves + optionally edits a variant
+    POST /feedback — thumbs up/down + issue note
+    GET /messages/{user_id} — dashboard: list user's past messages
+    GET /health — health check: Ollama + DB connectivity
 """
 
-import uuid
-import time
-import httpx
-from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
-from sqlalchemy.orm import Session
-from graph.pipeline import app, run_pipeline, arun_pipeline
-from api.schemas import (
-    GenerateRequest, GenerateResponse,
-    ApproveRequest, ApproveResponse,
-    FeedbackRequest,
-    MessageDetailResponse, MessageVariant,
-    ToneReview, RunSummary,
-    PipelineStatusResponse,
-    HealthResponse, ErrorResponse,
-)
-from db.database import get_db
-from db import queries
-from graph.pipeline import run_pipeline
-from graph.state import AgentState
-from core.config import settings
+import json
 import logging
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import List
+
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+)
+from fastapi.responses import Response, StreamingResponse
+from sqlalchemy.orm import Session
+
+from api.schemas import (
+    ApproveRequest,
+    ApproveResponse,
+    FeedbackRequest,
+    GenerateRequest,
+    GenerateResponse,
+    HealthResponse,
+    MessageDetailResponse,
+    PipelineStatusResponse,
+    RunSummary,
+)
+from core.config import settings
+from db import queries
+from db.database import get_db
+from graph.pipeline import app, run_pipeline
+from graph.state import AgentState
 
 logger = logging.getLogger(__name__)
+
 router = APIRouter()
-# Inside api/routes.py
-from fastapi.responses import StreamingResponse
 
+# ============================================================================
+# STREAMING PIPELINE
+# ============================================================================
 
-@router.post("/api/v1/run")
+@router.post("/run")
 async def handle_pipeline(payload: dict):
-    config = {"configurable": {"thread_id": payload["session_id"]}}
+    """
+    Stream LangGraph events for a pipeline run.
+    """
+    config = {
+        "configurable": {
+            "thread_id": payload["session_id"]
+        }
+    }
 
     async def event_generator():
-        # Streams events out instantly as the agents think
-        async for event in app.astream_events(payload["input_state"], config, version="v2"):
+        async for event in app.astream_events(
+            payload["input_state"],
+            config,
+            version="v2",
+        ):
             if event["event"] == "on_chat_model_stream":
-                yield event["data"]["chunk"].content
+                chunk = event["data"].get("chunk")
+                if chunk is not None:
+                    content = getattr(chunk, "content", "")
+                    if content:
+                        yield content
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
-
-
-# ── Helpers ───────────────────────────────────────────────────────────────────
-
-def _message_to_response(record) -> MessageDetailResponse:
-    """Convert a DB Message ORM object to a MessageDetailResponse."""
-    variants = [MessageVariant(**v) for v in (record.all_variants or [])]
-    reviews  = [ToneReview(**r)  for r in (record.tone_reviews or [])]
-    summary  = RunSummary(**(record.run_summary or {})) if record.run_summary else None
-
-    return MessageDetailResponse(
-        session_id=record.session_id,
-        final_message=record.final_message or "",
-        final_variant_label=record.final_variant_label or "",
-        all_variants=variants,
-        run_summary=summary,
-        approved=record.approved or False,
-        approved_label=record.approved_label,
-        created_at=record.created_at,
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
     )
 
-
-def _run_pipeline_task(session_id: str, initial_state: AgentState,
-                       user_id: str, db_url: str) -> None:
+# ============================================================================
+# HELPERS
+# ============================================================================
+def _message_to_response(record) -> MessageDetailResponse:
     """
-    Background task: runs the full LangGraph pipeline and saves result to DB.
-    Uses its own DB session since BackgroundTasks run outside the request context.
+    Convert a database Message record into MessageDetailResponse.
+    """
+    raw_summary = getattr(record, "run_summary", None)
+
+    # Parse JSON string if necessary
+    if isinstance(raw_summary, str):
+        try:
+            raw_summary = json.loads(raw_summary)
+        except (json.JSONDecodeError, TypeError):
+            raw_summary = {}
+
+    if not isinstance(raw_summary, dict):
+        raw_summary = {}
+
+    # Top strengths
+    raw_strengths = raw_summary.get("top_strengths", [])
+    if not isinstance(raw_strengths, list):
+        raw_strengths = []
+
+    top_strengths = []
+    for strength in raw_strengths:
+        if isinstance(strength, dict):
+            value = strength.get("strength")
+            if value:
+                top_strengths.append(str(value))
+        elif isinstance(strength, str):
+            top_strengths.append(strength)
+
+    # Variant scores
+    raw_variant_scores = raw_summary.get("variant_scores", {})
+    if not isinstance(raw_variant_scores, dict):
+        raw_variant_scores = {}
+
+    variant_scores = {}
+    for label, score in raw_variant_scores.items():
+        try:
+            variant_scores[str(label)] = float(score)
+        except (TypeError, ValueError):
+            variant_scores[str(label)] = 0.0
+
+    # Best variant
+    best_variant_label = (
+        raw_summary.get("best_variant_label")
+        or getattr(record, "final_variant_label", None)
+        or getattr(record, "approved_label", None)
+        or "Variant A"
+    )
+
+    # Build RunSummary
+    validated_summary = RunSummary(
+        job_title=str(
+            raw_summary.get("job_title", "Software Engineer")
+            or "Software Engineer"
+        ),
+        company_name=str(
+            raw_summary.get("company_name", "Target Company")
+            or "Target Company"
+        ),
+        recruiter_name=str(
+            raw_summary.get("recruiter_name", "Hiring Professional")
+            or "Hiring Professional"
+        ),
+        match_score=int(raw_summary.get("match_score", 0) or 0),
+        top_strengths=top_strengths,
+        persona_summary=str(
+            raw_summary.get("persona_summary", "Professional interaction profile.")
+            or "Professional interaction profile."
+        ),
+        formality_level=str(
+            raw_summary.get("formality_level", "professional")
+            or "professional"
+        ),
+        hook_angle=str(
+            raw_summary.get("hook_angle", "Value Proposition Alignment")
+            or "Value Proposition Alignment"
+        ),
+        tone_score=float(raw_summary.get("tone_score", 0.0) or 0.0),
+        best_variant_label=str(best_variant_label),
+        retry_count=int(raw_summary.get("retry_count", 0) or 0),
+        variant_scores=variant_scores,
+        craft_notes=str(
+            raw_summary.get("craft_notes", "Message constructed cleanly.")
+            or "Message constructed cleanly."
+        ),
+    )
+
+    # Record ID
+    record_id = str(getattr(record, "session_id", "unknown_id"))
+
+    # Final message
+    final_message = (
+        getattr(record, "final_message", None)
+        or getattr(record, "generated_message", None)
+        or ""
+    )
+
+    # Final variant
+    final_variant_label = (
+        getattr(record, "final_variant_label", None)
+        or getattr(record, "approved_label", None)
+        or best_variant_label
+        or "Variant A"
+    )
+
+    # Created timestamp
+    created_at = getattr(record, "created_at", None)
+    if created_at is None:
+        created_at = datetime.now(timezone.utc)
+
+    # All variants
+    all_variants = getattr(record, "all_variants", None)
+    if not isinstance(all_variants, list):
+        all_variants = []
+
+    # Approval status
+    approved = bool(getattr(record, "approved", False))
+
+    # Final response
+    return MessageDetailResponse(
+        id=record_id,
+        session_id=str(record.session_id),
+        final_message=str(final_message),
+        final_variant_label=str(final_variant_label),
+        approved_label=str(
+            getattr(record, "approved_label", None)
+            or final_variant_label
+            or "Variant A"
+        ),
+        approved=approved,
+        all_variants=all_variants,
+        created_at=created_at,
+        tone_score=float(getattr(record, "tone_score", 0.0) or 0.0),
+        run_summary=validated_summary,
+        status=str(getattr(record, "status", "complete") or "complete"),
+    )
+
+# ============================================================================
+# BACKGROUND PIPELINE
+# ============================================================================
+
+def _run_pipeline_task(
+    session_id: str,
+    initial_state: AgentState,
+    user_id: str,
+    db_url: str,
+) -> None:
+    """
+    Run the full LangGraph pipeline in a background task.
+    A separate SQLAlchemy session is used because BackgroundTasks execute
+    outside the original request context.
     """
     from db.database import SessionLocal
     db = SessionLocal()
     start_ms = int(time.time() * 1000)
 
     try:
+        # --------------------------------------------------------------------
+        # Mark as running
+        # --------------------------------------------------------------------
         queries.update_message_status(db, session_id, "running")
+
+        # --------------------------------------------------------------------
+        # Execute LangGraph pipeline
+        # --------------------------------------------------------------------
         final_state = run_pipeline(initial_state, session_id)
+
+        # --------------------------------------------------------------------
+        # Save final pipeline result
+        # --------------------------------------------------------------------
         queries.save_pipeline_result(db, session_id, final_state)
 
+        # --------------------------------------------------------------------
+        # Usage information
+        # --------------------------------------------------------------------
         elapsed_ms = int(time.time() * 1000) - start_ms
-        run_summary = final_state.get("run_summary", {})
+        run_summary = final_state.get("run_summary", {}) or {}
 
         queries.log_usage(
             db,
@@ -103,22 +275,30 @@ def _run_pipeline_task(session_id: str, initial_state: AgentState,
         )
 
         logger.info(
-            f"Pipeline complete — session={session_id} "
-            f"tone={final_state.get('tone_score')} elapsed={elapsed_ms}ms"
+            "Pipeline complete — session=%s tone=%s elapsed=%sms",
+            session_id,
+            final_state.get("tone_score"),
+            elapsed_ms,
         )
 
     except Exception as e:
-        logger.error(f"Pipeline failed — session={session_id} error={e}")
-        queries.update_message_status(db, session_id, "error")
-        record = queries.get_message(db, session_id)
-        if record:
-            record.error = str(e)
-            db.commit()
+        logger.exception("Pipeline failed — session=%s error=%s", session_id, e)
+        try:
+            queries.update_message_status(db, session_id, "error")
+            record = queries.get_message(db, session_id)
+            if record:
+                record.error = str(e)
+                db.commit()
+        except Exception:
+            logger.exception(
+                "Failed to save pipeline error for session=%s", session_id
+            )
     finally:
         db.close()
 
-
-# ── Routes ────────────────────────────────────────────────────────────────────
+# ============================================================================
+# GENERATE
+# ============================================================================
 
 @router.post("/generate", response_model=GenerateResponse, status_code=202)
 async def generate_message(
@@ -127,17 +307,19 @@ async def generate_message(
     db: Session = Depends(get_db),
 ):
     """
-    Kick off the 6-agent pipeline.
-    Returns 202 Accepted immediately with a session_id.
-    Poll GET /status/{session_id} for progress, or wait for the
-    BackgroundTask to complete and then fetch GET /message/{session_id}.
-
-    For the Streamlit frontend we run synchronously (blocking) since
-    Streamlit manages its own async loop via st.status.
+    Start the 6-agent pipeline.
+    Returns 202 immediately with a session_id.
     """
     session_id = str(uuid.uuid4())
 
+    # ------------------------------------------------------------------------
+    # User
+    # ------------------------------------------------------------------------
     queries.get_or_create_user(db, request.user_id)
+
+    # ------------------------------------------------------------------------
+    # Create message record
+    # ------------------------------------------------------------------------
     queries.create_message_record(
         db,
         session_id=session_id,
@@ -145,25 +327,36 @@ async def generate_message(
         job_url=request.job_url,
         linkedin_url=request.linkedin_url,
     )
+
+    # ------------------------------------------------------------------------
+    # Cache resume
+    # ------------------------------------------------------------------------
     queries.update_user_resume(db, request.user_id, request.resume_text)
 
-  #  initial_state: AgentState = {
-     #   "user_id":      request.user_id,
-     #   "session_id":   session_id,
-      #  "job_url":      request.job_url,
-     #   "linkedin_url": request.linkedin_url,
-      #  "resume_text":  request.resume_text,
-       # "retry_count":  0,
-      #  "status":       "running",
-    #}
+    # ------------------------------------------------------------------------
+    # Initial LangGraph state
+    # ------------------------------------------------------------------------
+    recruiter_url = str(
+        getattr(request, "recruiter_url", getattr(request, "linkedin_url", ""))
+        or ""
+    ).strip()
+
+    linkedin_url = str(
+        getattr(request, "linkedin_url", getattr(request, "recruiter_url", ""))
+        or ""
+    ).strip()
+
     initial_state = {
         "job_url": str(request.job_url).strip(),
-        "recruiter_url": str(getattr(request, "recruiter_url", getattr(request, "linkedin_url", ""))).strip(),
-        "linkedin_url": str(getattr(request, "linkedin_url", getattr(request, "recruiter_url", ""))).strip(),
+        "recruiter_url": recruiter_url,
+        "linkedin_url": linkedin_url,
         "resume_text": str(request.resume_text).strip(),
-        "user_id": str(request.user_id).strip()
+        "user_id": str(request.user_id).strip(),
     }
 
+    # ------------------------------------------------------------------------
+    # Start background pipeline
+    # ------------------------------------------------------------------------
     background_tasks.add_task(
         _run_pipeline_task,
         session_id=session_id,
@@ -172,9 +365,11 @@ async def generate_message(
         db_url=settings.DB_PATH,
     )
 
-    logger.info(f"Pipeline queued — session={session_id} user={request.user_id}")
+    logger.info("Pipeline queued — session=%s user=%s", session_id, request.user_id)
 
-    # Return a minimal accepted response — Streamlit polls /status
+    # ------------------------------------------------------------------------
+    # Immediate response
+    # ------------------------------------------------------------------------
     return GenerateResponse(
         session_id=session_id,
         status="queued",
@@ -183,22 +378,40 @@ async def generate_message(
         all_variants=[],
         tone_reviews=[],
         run_summary=RunSummary(
-            job_title="", company_name="", recruiter_name="",
-            match_score=0, top_strengths=[], persona_summary="",
-            formality_level="", hook_angle="", tone_score=0.0,
-            best_variant_label="", retry_count=0,
-            variant_scores={}, craft_notes="",
+            job_title="",
+            company_name="",
+            recruiter_name="",
+            match_score=0,
+            top_strengths=[],
+            persona_summary="",
+            formality_level="",
+            hook_angle="",
+            tone_score=0.0,
+            best_variant_label="",
+            retry_count=0,
+            variant_scores={},
+            craft_notes="",
         ),
         created_at=datetime.now(timezone.utc),
     )
 
+# ============================================================================
+# STATUS
+# ============================================================================
 
 @router.get("/status/{session_id}", response_model=PipelineStatusResponse)
-async def get_pipeline_status(session_id: str, db: Session = Depends(get_db)):
-    """Poll this endpoint to get live pipeline progress."""
+async def get_pipeline_status(
+    session_id: str, db: Session = Depends(get_db)
+):
+    """
+    Return current pipeline status.
+    """
     record = queries.get_message(db, session_id)
     if not record:
-        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+        raise HTTPException(
+            status_code=404,
+            detail=f"Session '{session_id}' not found."
+        )
 
     return PipelineStatusResponse(
         session_id=session_id,
@@ -208,47 +421,62 @@ async def get_pipeline_status(session_id: str, db: Session = Depends(get_db)):
         error=record.error,
     )
 
+# ============================================================================
+# GET MESSAGE
+# ============================================================================
 
 @router.get("/message/{session_id}", response_model=MessageDetailResponse)
-async def get_message(session_id: str, db: Session = Depends(get_db)):
-    """Fetch a completed message and all its metadata by session_id."""
+async def get_message(
+    session_id: str, db: Session = Depends(get_db)
+):
+    """
+    Fetch completed message and metadata by session_id.
+    """
     record = queries.get_message(db, session_id)
     if not record:
-        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
-    if record.status not in ("complete", "error"):
         raise HTTPException(
-            status_code=202,
-            detail=f"Pipeline still running — status: {record.status}"
+            status_code=404,
+            detail=f"Message for session '{session_id}' not found."
         )
+
     return _message_to_response(record)
 
+# ============================================================================
+# APPROVE
+# ============================================================================
 
 @router.post("/approve", response_model=ApproveResponse)
-async def approve_message(request: ApproveRequest, db: Session = Depends(get_db)):
-    """User approves a message variant (with optional edits) for saving."""
+async def approve_message(
+    request: ApproveRequest, db: Session = Depends(get_db)
+):
+    """
+    Approve a generated message.
+    Save the selected variant, including an optional user edit.
+    """
     record = queries.get_message(db, request.session_id)
     if not record:
         raise HTTPException(status_code=404, detail="Session not found.")
+    if record.status != "complete":
+        raise HTTPException(status_code=409, detail="Message is not ready for approval.")
 
-    # Determine the message to save: edited version or the original variant
-    saved_message = request.edited_message
+    variants = record.all_variants if isinstance(record.all_variants, list) else []
+    selected = next(
+        (variant for variant in variants if variant.get("label") == request.approved_label),
+        None,
+    )
+    if selected is None:
+        raise HTTPException(status_code=400, detail="Unknown message variant.")
+
+    saved_message = (request.edited_message or selected.get("message") or "").strip()
     if not saved_message:
-        variants = record.all_variants or []
-        match = next((v for v in variants if v["label"] == request.approved_label), None)
-        if not match:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Variant '{request.approved_label}' not found in this session."
-            )
-        saved_message = match["message"]
+        raise HTTPException(status_code=400, detail="Approved message cannot be empty.")
 
-    updated = queries.approve_message(
+    queries.approve_message(
         db,
         session_id=request.session_id,
         approved_label=request.approved_label,
         saved_message=saved_message,
     )
-
     return ApproveResponse(
         session_id=request.session_id,
         approved_label=request.approved_label,
@@ -258,8 +486,10 @@ async def approve_message(request: ApproveRequest, db: Session = Depends(get_db)
 
 
 @router.post("/feedback", status_code=204)
-async def submit_feedback(request: FeedbackRequest, db: Session = Depends(get_db)):
-    """Submit thumbs up/down + optional issue note for a generated message."""
+async def submit_feedback(
+    request: FeedbackRequest, db: Session = Depends(get_db)
+):
+    """Save feedback for a completed pipeline run."""
     record = queries.get_message(db, request.session_id)
     if not record:
         raise HTTPException(status_code=404, detail="Session not found.")
@@ -272,43 +502,39 @@ async def submit_feedback(request: FeedbackRequest, db: Session = Depends(get_db
         thumbs_up=request.thumbs_up,
         issue_note=request.issue_note,
     )
+    return Response(status_code=204)
 
+# ============================================================================
+# LIST MESSAGES
+# ============================================================================
 
-@router.get("/messages/{user_id}", response_model=list[MessageDetailResponse])
+@router.get("/messages/{user_id}", response_model=List[MessageDetailResponse])
 async def list_user_messages(
     user_id: str,
     limit: int = 20,
     offset: int = 0,
     db: Session = Depends(get_db),
 ):
-    """Dashboard endpoint — list all past messages for a user."""
-    records = queries.get_user_messages(db, user_id, limit=limit, offset=offset)
-    return [_message_to_response(r) for r in records if r.status == "complete"]
+    """
+    Return the user's previous messages with pagination.
+    """
+    from urllib.parse import unquote
 
+    sanitized_user_id = unquote(user_id).strip()
 
-@router.get("/health", response_model=HealthResponse)
-async def health_check(db: Session = Depends(get_db)):
-    """Check Ollama connectivity and DB status."""
-    # Check Ollama
-    ollama_ok = False
-    try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            resp = await client.get(f"{settings.OLLAMA_BASE_URL}/api/tags")
-            ollama_ok = resp.status_code == 200
-    except Exception:
-        pass
+    if limit < 1:
+        limit = 20
+    if limit > 100:
+        limit = 100
+    if offset < 0:
+        offset = 0
 
-    # Check DB
-    db_ok = False
-    try:
-        db.execute(__import__("sqlalchemy").text("SELECT 1"))
-        db_ok = True
-    except Exception:
-        pass
+    records = queries.get_user_messages(db, sanitized_user_id)
 
-    return HealthResponse(
-        status="ok" if (ollama_ok and db_ok) else "degraded",
-        ollama_connected=ollama_ok,
-        db_connected=db_ok,
-        version=settings.VERSION,
-    )
+    if not records:
+        return []
+
+    if isinstance(records, list):
+        records = records[offset: offset + limit]
+
+    return [_message_to_response(record) for record in records]

@@ -90,9 +90,9 @@ class LLMRouter:
                 return await client.chat(messages, temperature=temperature, max_tokens=max_tokens)
             except Exception as e:
                 last_err = e
-                log.warning("Provider %s failed: %s", client.name, e)
+                log.warning("Provider %s failed: %r", client.name, e)
                 continue
-        raise RuntimeError(f"All LLM providers failed. Last error: {last_err}")
+            raise RuntimeError(f"All LLM providers failed. Last error: {last_err!r}")
 
 
 _router: LLMRouter | None = None

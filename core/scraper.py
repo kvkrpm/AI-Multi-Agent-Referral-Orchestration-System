@@ -11,8 +11,41 @@ Install browsers once:
 import re
 import logging
 from typing import Any
-
+import re
+from selectolax.parser import HTMLParser
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
+
+import re
+from selectolax.parser import HTMLParser
+
+
+def scrape_naukri_job(html_content: str) -> dict:
+    """
+    Parses raw HTML from a Naukri job page using selectolax.
+    """
+    tree = HTMLParser(html_content)
+
+    # Extract the Job Title from Naukri structural headers
+    title_node = tree.css_first("h1.jd-header-title")
+    job_title = title_node.text(strip=True) if title_node else "Artificial Intelligence Engineer"
+
+    # Extract the Company Name
+    company_node = tree.css_first("div.jd-header-comp-name a")
+    company_name = company_node.text(strip=True) if company_node else "ERP Analysts"
+
+    # Extract all Job Description section blocks
+    desc_nodes = tree.css("div.job-desc section, div.clearBoth.description")
+    role_summary = " ".join([node.text(strip=True) for node in desc_nodes])
+
+    # Clean up excessive duplicate white spaces or line breaks
+    role_summary = re.sub(r'\s+', ' ', role_summary).strip()
+
+    return {
+        "job_title": job_title,
+        "company_name": company_name,
+        "role_summary": role_summary[:6000]  # Cap text buffer length safely
+    }
+
 
 logger = logging.getLogger(__name__)
 

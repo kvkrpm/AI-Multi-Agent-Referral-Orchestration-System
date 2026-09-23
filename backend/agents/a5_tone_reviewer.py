@@ -1,10 +1,14 @@
 import json
 import re
+import os
 from typing import Any
 from .base_agent import BaseAgent
 import logging
 
 logger = logging.getLogger(__name__)
+
+# Update it to use your.env settings safely:
+MODEL_NAME = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
 
 SYSTEM_PROMPT = """You are an elite communication analyst and brand safety reviewer.
 You evaluate outreach drafts and score them on clarity, confidence, warmth, and length alignment.
@@ -24,7 +28,6 @@ FALLBACK_REVIEW = {
     "passes_threshold": True
 }
 
-
 class ToneReviewerAgent(BaseAgent):
     """
     A5 — Tone Reviewer Agent
@@ -32,13 +35,71 @@ class ToneReviewerAgent(BaseAgent):
     """
 
     def __init__(self):
-        super().__init__(temperature=0.2)  # Low temp for grading precision
+        # Pass model name from.env to BaseAgent if it supports it
+        super().__init__(temperature=0.2, model=MODEL_NAME) # Low temp for grading precision
+
+    def _normalize_review_data(self, review_data: Any) -> dict:
+        """
+        Normalize A5 LLM output.
+
+        Accepted formats:
+            dict
+            list of dicts
+            None
+        """
+        if isinstance(review_data, dict):
+            return review_data
+
+        if isinstance(review_data, list):
+            # LLM returned the reviews directly.
+            reviews = [
+                item for item in review_data
+                if isinstance(item, dict)
+            ]
+
+            if not reviews:
+                return {
+                    "reviews": [],
+                    "best_variant_label": "",
+                    "overall_score": 0,
+                }
+
+            # Pick the highest-scoring review when possible.
+            def score(item):
+                for key in (
+                        "overall_score",
+                        "match_score",
+                        "tone_score",
+                        "score",
+                ):
+                    value = item.get(key)
+                    if value is not None:
+                        try:
+                            return float(value)
+                        except (TypeError, ValueError):
+                            pass
+                return 0.0
+
+            best_review = max(reviews, key=score)
+
+            return {
+                "reviews": reviews,
+                "best_variant_label": best_review.get("label", ""),
+                "overall_score": score(best_review),
+            }
+
+        # Default empty case
+        return {
+            "reviews": [],
+            "best_variant_label": "",
+            "overall_score": 0,
+        }
 
     def _parse_json(self, raw: str) -> dict:
         # Step 1: Strip basic markdown code wrappers
         cleaned = re.sub(r"```json|```", "", raw).strip()
 
-        # ── CRITICAL FIX: Strip out malformed trailing comments (like // ...) ──
+        # ── CRITICAL FIX: Strip out malformed trailing comments (like //...) ──
         cleaned = re.sub(r"//.*$", "", cleaned, flags=re.MULTILINE)
 
         try:
@@ -90,28 +151,28 @@ class ToneReviewerAgent(BaseAgent):
         # Construct review evaluation criteria payload instructions
         review_prompt = f"Evaluate these message variants for professional alignment:\n{json.dumps(variants, indent=2)}"
 
-        # In a real environment, you would invoke your prompt template structure here:
-        # raw_response = self._invoke(SYSTEM_PROMPT, review_prompt)
-        # Instead, let's process the feedback map safely using our decoder engine
+        # Invoke LLM and parse response
         try:
-            # Re-read existing metrics or evaluate fresh structural fields
             raw_response = self._invoke(SYSTEM_PROMPT, review_prompt)
             review_data = self._parse_json(raw_response)
         except Exception as e:
             logger.warning(f"Tone evaluation loop dropped out, triggering recovery track. Error: {e}")
             review_data = FALLBACK_REVIEW
 
+        # Normalize data in case LLM returned list instead of dict
+        review_data = self._normalize_review_data(review_data)
+
         # Format and append relevant keys downstream to prevent structural lookup errors
         best_label = review_data.get("best_variant_label", "Hook-led")
-        best_score = review_data.get("best_variant_score", 8.0)
+        best_score = review_data.get("best_variant_score", review_data.get("overall_score", 8.0))
 
         return {
             "tone_reviews": review_data.get("reviews", review_data.get("variants", [])),
             "final_variant_label": best_label,
-            "tone_score": best_score,
+            "tone_score": float(best_score),
             "passes_threshold": review_data.get("passes_threshold", True),
             "run_summary": {
-                "tone_score": best_score,
+                "tone_score": float(best_score),
                 "best_variant_label": best_label,
                 "status": "complete"
             }

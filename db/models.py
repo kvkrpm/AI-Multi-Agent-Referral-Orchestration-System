@@ -39,7 +39,9 @@ class Message(Base):
     # Approval
     approved            = Column(Boolean, default=False)
     approved_label      = Column(String, nullable=True)
-    approved_message    = Column(Text, nullable=True)       # may differ if user edited
+    generated_message = Column(Text, nullable=True)
+    approved_message = Column(Text, nullable=True)
+    #approved_message    = Column(Text, nullable=True)       # may differ if user edited
 
     created_at          = Column(DateTime(timezone=True), server_default=func.now())
     updated_at          = Column(DateTime(timezone=True), onupdate=func.now())

@@ -100,9 +100,9 @@ if submitted:
     with st.spinner("Queuing pipeline..."):
         try:
             resp = requests.post(
-                "http://localhost:8000/api/v1/generate",  # Your endpoint URL
-                json=request_payload,                    # Fixed payload variable mismatch
-                timeout=None                             # Unlimited timeout ceiling for local LLM processing
+                api_url("/generate"),
+                json=request_payload,
+                timeout=30,
             )
 
         except requests.exceptions.ConnectionError:
@@ -125,6 +125,8 @@ if st.session_state["session_id"] and not st.session_state["pipeline_done"]:
 
     if final_status == "complete":
         # Fetch the full result
+        #result_resp = requests.get(api_url(f"/message/{session_id}"), timeout=10)
+        #result_resp = requests.get(f"http://localhost:8000/message/{session_id}", timeout=10)
         result_resp = requests.get(api_url(f"/message/{session_id}"), timeout=10)
         if result_resp.status_code == 200:
             st.session_state["result"]        = result_resp.json()

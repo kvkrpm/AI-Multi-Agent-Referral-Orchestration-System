@@ -27,9 +27,10 @@ class OllamaClient(LLMClient):
             "model": model or self.model,
             "messages": [m.to_dict() for m in messages],
             "stream": False,
+            "keep_alive": "10m",
             "options": {"temperature": temperature, "num_predict": max_tokens},
         }
-        async with httpx.AsyncClient(timeout=120) as cx:
+        async with httpx.AsyncClient(timeout=300) as cx:
             r = await cx.post(f"{self.host}/api/chat", json=payload)
             r.raise_for_status()
             data = r.json()

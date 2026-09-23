@@ -3,8 +3,48 @@ import re
 from typing import Any
 # Fixed: Explicit relative import matching package layouts cleanly
 from .base_agent import BaseAgent
+
 from core.scraper import scrape_job_page, scrape_linkedin_profile
 import logging
+from selectolax.parser import HTMLParser
+
+
+def scrape_naukri_job(html_content: str) -> dict:
+    """
+    Parses raw HTML from a Naukri job page using selectolax for rapid processing.
+    """
+    try:
+        tree = HTMLParser(html_content)
+
+        # Extract Job Title
+        title_node = tree.css_first("h1.jd-header-title")
+        job_title = title_node.text(strip=True) if title_node else "Software Engineer"
+
+        # Extract Company Name
+        company_node = tree.css_first("div.jd-header-comp-name a")
+        company_name = company_node.text(strip=True) if company_node else "Target Company"
+
+        # Extract Job Description Text Blocks
+        desc_nodes = tree.css("div.job-desc section, div.clearBoth.description")
+        role_summary = " ".join([node.text(strip=True) for node in desc_nodes])
+
+        # Clean text anomalies or duplicate whitespaces
+        role_summary = re.sub(r'\s+', ' ', role_summary).strip()
+
+        return {
+            "job_title": job_title,
+            "company_name": company_name,
+            "company_description": f"Technology enterprise operating as {company_name}.",
+            "role_summary": role_summary[:300],
+            "required_skills": ["Python", "AI Engineering"],
+            "preferred_skills": [],
+            "experience_level": "mid",
+            "tech_stack": ["Python"],
+            "key_responsibilities": [role_summary[:200]]
+        }
+    except Exception:
+        return {}
+
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +95,6 @@ class ResearchAgent(BaseAgent):
     """
 
     def __init__(self, model: str = None, temperature: float = 0.2):
-        # Explicitly call parent class constructor to set up self.model and self.llm
         super().__init__(model=model, temperature=temperature)
         self.name = "ResearchAgent"
 
@@ -68,7 +107,6 @@ class ResearchAgent(BaseAgent):
         except json.JSONDecodeError:
             try:
                 logger.warning(f"ResearchAgent ({label}): Direct JSON parse failed. Running Regex block extractor...")
-                # Search strictly for contents between the first '{' and last '}'
                 match = re.search(r"\{.*\}", raw, re.DOTALL)
                 if match:
                     return json.loads(match.group(0))
@@ -78,96 +116,78 @@ class ResearchAgent(BaseAgent):
                 raise ValueError(f"ResearchAgent could not parse {label} response as JSON.")
 
     def _extract_job_info(self, raw_job: str) -> dict:
-        # Context token slicing boundary limits to maximize inference speeds
-        prompt = EXTRACT_JOB_PROMPT.format(raw_job=raw_job[:1500])
+        prompt = EXTRACT_JOB_PROMPT.format(raw_job=raw_job[:2500])
         raw = self._invoke(SYSTEM_PROMPT, prompt)
         return self._parse_json(raw, "job")
 
     def _extract_recruiter_info(self, raw_profile: str) -> dict:
-        # Context token slicing boundary limits to maximize inference speeds
         prompt = EXTRACT_RECRUITER_PROMPT.format(raw_profile=raw_profile[:1200])
         raw = self._invoke(SYSTEM_PROMPT, prompt)
         return self._parse_json(raw, "recruiter")
 
     def run(self, state: Any) -> dict[str, Any]:
-        # Handle state dictionaries transparently whether passed as an object wrapper or raw map
         state_dict = getattr(state, "state", state) if not isinstance(state, dict) else state
 
-        job_url = state_dict.get("job_url", "")
+        job_url = state_dict.get("job_url", "").strip()
         linkedin_url = state_dict.get("linkedin_url", "") or state_dict.get("recruiter_url", "")
 
         if not job_url:
             raise ValueError("ResearchAgent: 'job_url' is required in state.")
 
-        logger.info(f"ResearchAgent: scraping job URL — {job_url}")
+        logger.info(f"ResearchAgent: processing job URL — {job_url}")
 
-        # Scrape job page
+        # ── 🛠️ FIX: Use uniform page downloader function ─────────────────────
         raw_job = scrape_job_page(job_url)
+        job_info = {}
 
-        # Extract structured job info
-        try:
-            job_info = self._extract_job_info(raw_job)
-        except Exception as e:
-            logger.warning(f"Job extraction failed, using default fallback profile values. Error: {e}")
-            job_info = {
-                "job_title": "Gen AI Developer",
-                "company_name": "Straive",
-                "company_description": "Global technology firm specializing in data-driven AI systems.",
-                "role_summary": "Developing scalable Generative AI and backend application layers.",
-                "required_skills": ["Python", "LLMs", "FastAPI"],
-                "preferred_skills": ["LangChain", "Docker"],
-                "experience_level": "mid",
-                "tech_stack": ["Python", "Ollama", "FAISS"],
-                "key_responsibilities": ["Build RAG solutions", "Deploy AI endpoints"]
-            }
+        # Route extraction format based on domain patterns natively
+        if "naukri.com" in job_url.lower():
+            logger.info("ResearchAgent: Sourcing Naukri specific structural blocks...")
+            naukri_extracted = scrape_naukri_job(raw_job)
+            if naukri_extracted:
+                job_info = naukri_extracted
 
-        # Recruiter default profiles
+        # Fallback to LLM structural description parsing if not Naukri or if selectolax was blank
+        if not job_info:
+            try:
+                job_info = self._extract_job_info(raw_job)
+            except Exception as e:
+                logger.warning(f"Job extraction failed, using default fallback profile values. Error: {e}")
+                job_info = {
+                    "job_title": "Gen AI Developer",
+                    "company_name": "Straive",
+                    "company_description": "Global technology firm specializing in data-driven AI systems.",
+                    "role_summary": "Developing scalable Generative AI and backend application layers.",
+                    "required_skills": ["Python", "LLMs", "FastAPI"],
+                    "preferred_skills": ["LangChain", "Docker"],
+                    "experience_level": "mid",
+                    "tech_stack": ["Python", "Ollama", "FAISS"],
+                    "key_responsibilities": ["Build RAG solutions", "Deploy AI endpoints"]
+                }
+
+        # Recruiter default profiles initialization
         recruiter_info = {
             "recruiter_name": "Recruiter",
             "recruiter_title": "Talent Acquisition Specialist",
-            "recruiter_company": job_info.get("company_name", "Straive"),
-            "recruiter_summary": "Technical Recruiter managing active AI/ML candidate engineering pipelines.",
+            "recruiter_company": job_info.get("company_name", "Target Company"),
+            "recruiter_summary": "Technical Recruiter managing active candidate engineering pipelines.",
             "background_keywords": ["Gen AI", "Recruitment", "Sourcing"],
             "shared_interests": [],
             "years_at_company": "unknown"
         }
 
-        recruiter_raw_text = ""
-        recruiter_url = linkedin_url
-
-        # Recruiter scraping
+        # Recruiter profile scraping execution
         if linkedin_url and linkedin_url.strip():
             logger.info(f"ResearchAgent: scraping LinkedIn — {linkedin_url}")
-            recruiter_raw_text = scrape_linkedin_profile(linkedin_url)
-
-            # If profile text exists → extract properly
-            if recruiter_raw_text and recruiter_raw_text.strip():
-                try:
+            try:
+                recruiter_raw_text = scrape_linkedin_profile(linkedin_url)
+                if recruiter_raw_text and recruiter_raw_text.strip():
                     recruiter_info = self._extract_recruiter_info(recruiter_raw_text)
-                except Exception as e:
-                    logger.warning(f"Recruiter extraction failed. Using fallback defaults. Error: {e}")
+            except Exception as e:
+                logger.warning(f"Recruiter extraction failed. Using fallback defaults. Error: {e}")
 
-            # If LinkedIn login wall / blocked fallback parsing
-            if (not recruiter_raw_text or not recruiter_raw_text.strip()) and "linkedin.com" in recruiter_url:
-                try:
-                    # Extract handle from LinkedIn URL
-                    url_clean = recruiter_url.strip("/").split("/in/")[-1]
-                    name_parts = url_clean.split("-")
-                    extracted_name = name_parts[0].capitalize()
-
-                    if len(name_parts) > 1:
-                        extracted_name += f" {name_parts[1].capitalize()}"
-
-                    recruiter_info["recruiter_name"] = extracted_name
-                    logger.warning(f"LinkedIn login wall hit. Parsed name '{extracted_name}' directly from URL context.")
-                except Exception as e:
-                    logger.warning(f"Could not parse recruiter name from URL. Error: {e}")
-        else:
-            logger.warning("ResearchAgent: no LinkedIn URL provided — skipping recruiter scrape.")
-
-        # Ensure the structural keys return flat mappings transparently for downstream agents
         return {
             "job_info": job_info,
             "recruiter_info": recruiter_info,
-            "resume_text": state_dict.get("resume_text", "")
+            "status": "running"
         }

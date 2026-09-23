@@ -25,9 +25,7 @@ class Settings(BaseSettings):
     DB_PATH: str = "data/confidencereach.db"
     CHECKPOINT_DB_PATH: str = "data/checkpoints.db"
 
-    # CORS
-    #ALLOWED_ORIGINS: list[str] = ["http://localhost:8501", "http://localhost:3000"]
-    # Ensure this is assigned cleanly with no env mapping dependencies
+    # CORS. In production, provide a JSON list through ALLOWED_ORIGINS.
     ALLOWED_ORIGINS: list[str] = [
         "http://localhost:8501",
         "http://127.0.0.1:8501",

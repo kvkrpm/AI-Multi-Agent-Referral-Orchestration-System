@@ -8,6 +8,7 @@ Graph topology:
                                                     tone_reviewer
                                                     /           \
                                     (score < 7 & retries < 3)  (score >= 7 or retries >= 3)
+
                                            |                          |
                                     message_crafter              delivery -> END
 """
@@ -15,6 +16,7 @@ import logging
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import StateGraph, END
 
+#  CRITICAL: Force the pipeline to import your annotated state definition!
 from graph.state import AgentState
 from graph.nodes import (
     research_node,
@@ -26,7 +28,14 @@ from graph.nodes import (
 )
 from graph.edges import should_retry_or_deliver
 
+
 logger = logging.getLogger(__name__)
+
+# ============================================================
+# Core State Schema Configuration
+# ============================================================
+# Force strict primitive and dict models to replace list appender defaults
+
 
 # ============================================================
 # In-Memory Persistent Memory Setup
@@ -113,7 +122,42 @@ def run_pipeline(initial_state: AgentState, session_id: str) -> AgentState:
     config = get_thread_config(session_id)
     logger.info(f"Pipeline starting - session_id={session_id}")
 
-    final_state = app.invoke(initial_state, config=config)
+    # Stream node results so the API can expose live progress to the frontend.
+    from db.database import SessionLocal
+    from db import queries
+
+    final_state: AgentState = dict(initial_state)
+    completed_nodes: list[str] = []
+    db = SessionLocal()
+    try:
+        queries.update_message_status(
+            db, session_id, "running", current_node=RESEARCH, completed_nodes=[]
+        )
+        for event in app.stream(initial_state, config=config):
+            for node_name, state_slice in event.items():
+                if node_name not in completed_nodes:
+                    completed_nodes.append(node_name)
+                final_state = {**final_state, **state_slice}
+                next_node = None
+                if node_name == RESEARCH:
+                    next_node = PROFILE_ANALYZER
+                elif node_name == PROFILE_ANALYZER:
+                    next_node = PERSONALIZER
+                elif node_name == PERSONALIZER:
+                    next_node = MESSAGE_CRAFTER
+                elif node_name == MESSAGE_CRAFTER:
+                    next_node = TONE_REVIEWER
+                elif node_name == TONE_REVIEWER:
+                    next_node = DELIVERY if state_slice.get("passes_threshold", False) else MESSAGE_CRAFTER
+                queries.update_message_status(
+                    db,
+                    session_id,
+                    "running",
+                    current_node=next_node,
+                    completed_nodes=completed_nodes,
+                )
+    finally:
+        db.close()
 
     logger.info(
         f"Pipeline complete - session_id={session_id}, "
